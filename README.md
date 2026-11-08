@@ -2,6 +2,17 @@
 
 This project is a fork of [Dakkshin/after-effects-mcp](https://github.com/Dakkshin/after-effects-mcp), focused on broader production control through a compact MCP surface.
 
+<!-- moeffect-demo:start -->
+## Demo
+
+This After Effects tools overview includes XML2AE followed by After Effects MCP Extended.
+
+https://github.com/user-attachments/assets/02c3a819-4d42-48fe-abaa-a4e302555487
+
+[Watch on the website and read more about the tool collection](https://moeffect.gr/index.php/tools/ae-tools/).
+
+<!-- moeffect-demo:end -->
+
 Extended capabilities include:
 
 - A unified `after-effects` tool for inspection, properties, keyframes, effects, masks, shape contents, text, layers, compositions, project media, rendering, and frame capture
