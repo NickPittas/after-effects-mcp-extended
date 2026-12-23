@@ -101,7 +101,7 @@ type ChatRequest = {
   modelChoice?: ModelChoice;
 };
 
-const VERSION = "1.10.16";
+const VERSION = "1.10.17";
 const AE_BRIDGE_DIR = getAeBridgeDirectory();
 const CHAT_DIR = path.join(AE_BRIDGE_DIR, "codex-chat");
 const REQUEST_DIR = path.join(CHAT_DIR, "requests");
@@ -492,7 +492,7 @@ async function runAeBridgeCommand(operation: string, action: string, parameters:
       command: "aeCommand",
       id: commandId,
       chatOwnerPid: process.pid,
-      args: { operation, action, ...parameters },
+      args: { ...parameters, operation, action },
       bridgeInstanceId: health.heartbeat?.instanceId || null,
       timeoutMs,
       timestamp: new Date().toISOString(),

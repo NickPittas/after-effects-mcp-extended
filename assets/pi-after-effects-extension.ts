@@ -156,6 +156,7 @@ const operationActions: Record<string, readonly string[]> = {
   project: ["get", "new", "open", "media", "getItem", "updateItem", "import", "relink", "reload", "interpret", "proxy", "dependencies", "manifest", "cleanup", "createFolder", "save", "queueRender"],
   render: ["get", "add", "templates", "queueInAME", "show", "render", "update", "duplicate", "remove", "addOutput", "getOutput", "updateOutput", "removeOutput", "applyTemplate", "saveTemplate"],
   frame: ["copy", "capture"],
+  batch: ["run"],
 };
 
 const actionContract = Object.entries(operationActions)
@@ -249,9 +250,10 @@ export default function (pi: ExtensionAPI) {
       'For a centered 400px red vector square in an HD comp, use shape/add parameters like {"compName":"Harness Test","createLayer":{"name":"Red Square","position":[960,540]},"items":[{"type":"group","name":"Red Square","items":[{"type":"rectangle","name":"Rectangle Path","size":[400,400],"position":[0,0]},{"type":"fill","name":"Red Fill","color":[1,0,0],"opacity":100}]}]}.',
       "Verify changes by inspecting the resulting AE objects. Only claim visual verification when an actual Viewer or UI image was attached or captured and viewed.",
       `Only use these operation/action pairs: ${actionContract}.`,
+      "When several commands are already known, send them in one batch/run call: parameters {commands:[{operation,action,parameters}]}. They run in order, not in parallel. Target layers by layerName because adding layers shifts indexes.",
     ],
     parameters: Type.Object({
-      operation: Type.String({ description: "One capability area: inspect, property, keyframe, effect, mask, shape, text, layer, composition, project, render, or frame." }),
+      operation: Type.String({ description: "One capability area: inspect, property, keyframe, effect, mask, shape, text, layer, composition, project, render, frame, or batch." }),
       action: Type.String({ description: `Action permitted for the chosen operation. Exact matrix: ${actionContract}.` }),
       parameters: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Operation-specific structured parameters. Select compositions with compId, compIndex, or compName; layers with layerIndex or layerName; properties with propertyPath. composition/create accepts name, width, height, pixelAspect, duration, and frameRate." })),
     }),
@@ -265,7 +267,9 @@ export default function (pi: ExtensionAPI) {
       await fs.mkdir(bridgeDirectory, { recursive: true });
       await assertBridgeAvailable();
       const requestedTimeout = Number((params.parameters as Record<string, unknown> | undefined)?.timeoutMs);
-      const defaultTimeout = params.operation === "inspect" ? 60000 :
+      const batched = (params.parameters as { commands?: unknown[] } | undefined)?.commands;
+      const defaultTimeout = params.operation === "batch" ? 30000 * Math.max(1, Array.isArray(batched) ? batched.length : 1) :
+        params.operation === "inspect" ? 60000 :
         params.operation === "layer" && params.action === "replaceSource" && Array.isArray((params.parameters as Record<string, unknown> | undefined)?.replacements) ? 120000 : 30000;
       const timeoutMs = Math.min(600000, Math.max(1000, Number.isFinite(requestedTimeout) ? requestedTimeout : defaultTimeout));
       const releaseBridge = await acquireBridgeLock(timeoutMs + 5000, signal);
@@ -280,7 +284,7 @@ export default function (pi: ExtensionAPI) {
         await writeJsonAtomic(commandPath, {
           command: "aeCommand",
           id: commandId,
-          args: { operation: params.operation, action: params.action, ...(params.parameters || {}) },
+          args: { ...(params.parameters || {}), operation: params.operation, action: params.action },
           ...(chatOwnerPid === undefined ? {} : { chatOwnerPid }),
           bridgeInstanceId: bridgeStatus.instanceId || null,
           timeoutMs,

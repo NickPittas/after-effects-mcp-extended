@@ -32,6 +32,8 @@ Extended capabilities include:
 
 Composition Viewer attachments use AE's 8-bit PNG output module, avoiding the dark-image bug in `saveFrameToPng()` for 16/32-bit projects. Compositing remains at the project's original precision. Capture temporarily isolates a preview render job, restores existing queue selections, and removes its temporary job/files even on failure. It exports composition output; viewer-only exposure, channel, zoom, and monitor/proofing controls are not baked into the image.
 
+Version 1.10.17 adds `batch/run`, which runs up to 50 commands in order in one call: `{"operation":"batch","action":"run","parameters":{"commands":[{"operation":"composition","action":"create","parameters":{"name":"Demo"}}]}}`. It stops at the first failure unless `stopOnError` is `false`, and earlier commands stay applied. It also fixes the "Undo group mismatch" warning from renders and frame captures.
+
 Version 1.10.15 makes that capture helper available to the combined CEP bridge (correcting the 1.10.14 loading error). It also detects Pi in `%USERPROFILE%\.pi\agent\bin` and refreshes the companion's child-process PATH from the current user/system environment, so restarting AE does not lose Pi/Node installed after AE was launched. It does not modify the saved Windows PATH.
 - Native text animator/selector lifecycle with character, word, and line ranges, wiggly and expression selectors, animated values, expressions, and native match-name access
 - Improved bridge response tracking and direct rendered-frame image returns

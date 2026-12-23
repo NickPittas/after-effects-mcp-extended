@@ -1789,7 +1789,7 @@ function writeBridgeHeartbeat(stateName) {
         heartbeat.encoding = "UTF-8";
         if (!heartbeat.open("w")) return;
         heartbeat.write(JSON.stringify({
-            version: "1.10.16",
+            version: "1.10.17",
             state: stateName || (isChecking ? "checking" : "ready"),
             autoRun: autoRunCheckbox.value === true,
             instanceId: bridgeInstanceId,
@@ -2510,7 +2510,7 @@ function aeInspect(args) {
     var scope = args.scope || "composition";
     if (scope === "capabilities") {
         return {
-            bridgeVersion: "1.10.16",
+            bridgeVersion: "1.10.17",
             command: "aeCommand",
             operations: {
                 inspect: ["get"],
@@ -2524,7 +2524,8 @@ function aeInspect(args) {
                 composition: ["get", "create", "update", "duplicate", "remove"],
                 project: ["get", "new", "open", "media", "getItem", "updateItem", "import", "relink", "reload", "interpret", "proxy", "dependencies", "manifest", "cleanup", "createFolder", "save", "queueRender"],
                 render: ["get", "add", "templates", "queueInAME", "show", "render", "update", "duplicate", "remove", "addOutput", "getOutput", "updateOutput", "removeOutput", "applyTemplate", "saveTemplate"],
-                frame: ["copy", "capture"]
+                frame: ["copy", "capture"],
+                batch: ["run"]
             },
             textAnimators: {
                 actions: ["get", "add", "update", "remove"],
@@ -4899,31 +4900,43 @@ function aeCapturePreview(comp, time, output) {
     var job = null;
     var folder = new Folder(output.parent.fsName + "/.ae-mcp-preview-" + (new Date()).getTime() + "-" + Math.floor(Math.random() * 1000000));
     if (!folder.create()) throw new Error("Cannot create the preview render folder.");
+    // Rendering inside an open undo group makes AE report "Undo group mismatch",
+    // so the queue edits before and after the render are grouped separately.
     try {
-        for (var i = 1; i <= queue.numItems; i++) {
-            var item = queue.item(i);
-            previous.push({ item: item, render: item.render });
-            if (item.render) item.render = false;
+        app.beginUndoGroup("After Effects MCP Frame Capture");
+        try {
+            for (var i = 1; i <= queue.numItems; i++) {
+                var item = queue.item(i);
+                previous.push({ item: item, render: item.render });
+                if (item.render) item.render = false;
+            }
+            job = queue.items.add(comp);
+            job.timeSpanStart = time;
+            job.timeSpanDuration = comp.frameDuration;
+            job.outputModule(1).applyTemplate("_HIDDEN X-Factor 8");
+            // Applying a template invalidates the previous OutputModule reference.
+            job.outputModule(1).file = new File(folder.fsName + "/frame_[#####].png");
+        } finally {
+            app.endUndoGroup();
         }
-        job = queue.items.add(comp);
-        job.timeSpanStart = time;
-        job.timeSpanDuration = comp.frameDuration;
-        job.outputModule(1).applyTemplate("_HIDDEN X-Factor 8");
-        // Applying a template invalidates the previous OutputModule reference.
-        job.outputModule(1).file = new File(folder.fsName + "/frame_[#####].png");
         queue.render();
         var frames = folder.getFiles("frame_*.png");
         frames.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
         if (!frames.length || !frames[0].copy(output.fsName)) throw new Error("After Effects did not produce the preview PNG.");
         return output.fsName;
     } finally {
-        if (job) job.remove();
-        for (var j = 0; j < previous.length; j++) {
-            if (previous[j].item.render !== previous[j].render) previous[j].item.render = previous[j].render;
+        app.beginUndoGroup("After Effects MCP Frame Capture Cleanup");
+        try {
+            if (job) job.remove();
+            for (var j = 0; j < previous.length; j++) {
+                if (previous[j].item.render !== previous[j].render) previous[j].item.render = previous[j].render;
+            }
+            var temporaryFiles = folder.getFiles();
+            for (var k = 0; k < temporaryFiles.length; k++) if (temporaryFiles[k] instanceof File) temporaryFiles[k].remove();
+            folder.remove();
+        } finally {
+            app.endUndoGroup();
         }
-        var temporaryFiles = folder.getFiles();
-        for (var k = 0; k < temporaryFiles.length; k++) if (temporaryFiles[k] instanceof File) temporaryFiles[k].remove();
-        folder.remove();
     }
 }
 
@@ -4947,28 +4960,116 @@ function aeFrameCommand(args) {
     throw new Error("Unsupported frame action: " + args.action);
 }
 
-function aeCommand(args) {
-    app.beginUndoGroup("After Effects MCP Command");
+// AE reports "Undo group mismatch" when a render, a menu command or a project
+// open/new happens inside an open undo group, so those run without one.
+function aeNeedsUndoGroup(args) {
+    var operation = args.operation;
+    var action = args.action;
+    if (operation === "inspect" || operation === "frame") return false;
+    if (operation === "render") return !(action === "get" || action === "render" || action === "queueInAME" || action === "show");
+    if (operation === "project") {
+        if (action === "new" || action === "open" || action === "save") return false;
+        if (action === "queueRender" && args.renderNow) return false;
+    }
+    return true;
+}
+
+// Commands that must never run while an undo group is open.
+function aeForbidsUndoGroup(args) {
+    var operation = args.operation;
+    var action = args.action;
+    if (operation === "frame") return true;
+    if (operation === "render") return action === "render" || action === "queueInAME" || action === "show";
+    if (operation === "project") {
+        if (action === "new" || action === "open" || action === "save") return true;
+        if (action === "queueRender" && args.renderNow) return true;
+    }
+    return false;
+}
+
+function aeDispatch(args) {
+    if (args.operation === "inspect") return aeInspect(args);
+    if (args.operation === "property") return aePropertyCommand(args);
+    if (args.operation === "keyframe") return aeKeyframeCommand(args);
+    if (args.operation === "effect") return aeEffectCommand(args);
+    if (args.operation === "mask") return aeMaskCommand(args);
+    if (args.operation === "shape") return aeShapeCommand(args);
+    if (args.operation === "text") return aeTextCommand(args);
+    if (args.operation === "layer") return aeLayerCommand(args);
+    if (args.operation === "composition") return aeCompositionCommand(args);
+    if (args.operation === "project") return aeProjectCommand(args);
+    if (args.operation === "render") return aeRenderCommand(args);
+    if (args.operation === "frame") return aeFrameCommand(args);
+    throw new Error("Unsupported operation: " + args.operation);
+}
+
+var AE_BATCH_LIMIT = 50;
+
+// Runs several commands, in order, in one bridge round trip. Consecutive edits
+// share one undo step; the group closes around commands that forbid it.
+function aeBatchCommand(args) {
+    var commands = args.commands;
+    if (args.action !== "run") throw new Error("Unsupported batch action: " + args.action);
+    if (Object.prototype.toString.call(commands) !== "[object Array]" || !commands.length) throw new Error("batch/run requires a nonempty commands array.");
+    if (commands.length > AE_BATCH_LIMIT) throw new Error("batch/run accepts at most " + AE_BATCH_LIMIT + " commands.");
+    var prepared = [];
+    for (var c = 0; c < commands.length; c++) {
+        var command = commands[c];
+        if (!command || !command.operation || !command.action) throw new Error("Command " + (c + 1) + " requires operation and action.");
+        if (command.operation === "batch") throw new Error("Command " + (c + 1) + ": a batch cannot contain another batch.");
+        var merged = {};
+        for (var key in command.parameters) merged[key] = command.parameters[key];
+        merged.operation = command.operation;
+        merged.action = command.action;
+        prepared.push(merged);
+    }
+    var results = [];
+    var failed = 0;
+    var firstFailure = "";
+    var groupOpen = false;
     try {
-        var data = null;
-        if (args.operation === "inspect") data = aeInspect(args);
-        else if (args.operation === "property") data = aePropertyCommand(args);
-        else if (args.operation === "keyframe") data = aeKeyframeCommand(args);
-        else if (args.operation === "effect") data = aeEffectCommand(args);
-        else if (args.operation === "mask") data = aeMaskCommand(args);
-        else if (args.operation === "shape") data = aeShapeCommand(args);
-        else if (args.operation === "text") data = aeTextCommand(args);
-        else if (args.operation === "layer") data = aeLayerCommand(args);
-        else if (args.operation === "composition") data = aeCompositionCommand(args);
-        else if (args.operation === "project") data = aeProjectCommand(args);
-        else if (args.operation === "render") data = aeRenderCommand(args);
-        else if (args.operation === "frame") data = aeFrameCommand(args);
-        else throw new Error("Unsupported operation: " + args.operation);
+        for (var i = 0; i < prepared.length; i++) {
+            var item = prepared[i];
+            if (aeForbidsUndoGroup(item)) {
+                if (groupOpen) { app.endUndoGroup(); groupOpen = false; }
+            } else if (!groupOpen && aeNeedsUndoGroup(item)) {
+                app.beginUndoGroup("After Effects MCP Batch");
+                groupOpen = true;
+            }
+            try {
+                results.push({ index: i + 1, operation: item.operation, action: item.action, status: "success", data: aeDispatch(item) });
+            } catch (error) {
+                failed++;
+                if (!firstFailure) firstFailure = "Command " + (i + 1) + " (" + item.operation + "/" + item.action + ") failed: " + error.toString();
+                results.push({ index: i + 1, operation: item.operation, action: item.action, status: "error", message: error.toString(), line: error.line || null });
+                if (args.stopOnError !== false) break;
+            }
+        }
+    } finally {
+        if (groupOpen) app.endUndoGroup();
+    }
+    var response = {
+        status: failed ? "error" : "success",
+        operation: "batch",
+        action: args.action,
+        data: { total: prepared.length, succeeded: results.length - failed, failed: failed, notRun: prepared.length - results.length, results: results }
+    };
+    if (failed) response.message = firstFailure + " Successful commands stay applied.";
+    return response;
+}
+
+function aeCommand(args) {
+    var useUndoGroup = false;
+    try {
+        if (args.operation === "batch") return JSON.stringify(aeBatchCommand(args));
+        useUndoGroup = aeNeedsUndoGroup(args);
+        if (useUndoGroup) app.beginUndoGroup("After Effects MCP Command");
+        var data = aeDispatch(args);
         return JSON.stringify({ status: "success", operation: args.operation, action: args.action, data: data });
     } catch (error) {
         return JSON.stringify({ status: "error", operation: args.operation, action: args.action, message: error.toString(), line: error.line || null });
     } finally {
-        app.endUndoGroup();
+        if (useUndoGroup) app.endUndoGroup();
     }
 }
 

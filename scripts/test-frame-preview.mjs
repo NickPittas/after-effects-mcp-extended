@@ -20,6 +20,7 @@ for (const failure of [null, 'template', 'render', 'copy']) {
     remove() { removedFolder = true; }
   }
   const comp = { frameDuration: 1 / 25 };
+  let undoDepth = 0;
   const outputModule = {
     applyTemplate(name) { assert.equal(name, '_HIDDEN X-Factor 8'); if (failure === 'template') throw Error('template'); },
   };
@@ -34,6 +35,7 @@ for (const failure of [null, 'template', 'render', 'copy']) {
       return job;
     } },
     render() {
+      assert.equal(undoDepth, 0, 'render must run outside any undo group');
       assert.deepEqual(jobs.map(j => j.render), [false, false, true]);
       assert.equal(jobs[2].timeSpanStart, 2);
       assert.equal(jobs[2].timeSpanDuration, comp.frameDuration);
@@ -43,10 +45,16 @@ for (const failure of [null, 'template', 'render', 'copy']) {
   };
   const project = { renderQueue: queue };
   Object.defineProperty(project, 'bitsPerChannel', { get() { return 32; }, set() { throw Error('Must preserve project precision'); } });
-  const context = vm.createContext({ app: { project }, Folder, File, Date, Math, Error });
+  const app = {
+    project,
+    beginUndoGroup() { assert.equal(undoDepth, 0); undoDepth++; },
+    endUndoGroup() { assert.equal(undoDepth, 1); undoDepth--; },
+  };
+  const context = vm.createContext({ app, Folder, File, Date, Math, Error });
   vm.runInContext(helper, context);
   if (failure) assert.throws(() => context.aeCapturePreview(comp, 2, new File('/captures/result.png')));
   else assert.equal(context.aeCapturePreview(comp, 2, new File('/captures/result.png')), '/captures/result.png');
+  assert.equal(undoDepth, 0);
   assert.deepEqual(jobs.map(j => j.render), [true, false]);
   assert.equal(files.length, 0);
   assert.equal(removedFolder, true);
@@ -54,4 +62,11 @@ for (const failure of [null, 'template', 'render', 'copy']) {
   assert.throws(() => context.aeCapturePreview(comp, 2, new File('/captures/result.png')), /current render/);
 }
 assert.doesNotMatch(source, /comp\.saveFrameToPng\(/);
+const gate = vm.createContext({});
+vm.runInContext(source.slice(source.indexOf('function aeNeedsUndoGroup('), source.indexOf('function aeCommand(')), gate);
+for (const [operation, action, renderNow, expected] of [
+  ['frame', 'capture', false, false], ['inspect', 'get', false, false], ['render', 'render', false, false],
+  ['render', 'add', false, true], ['project', 'open', false, false], ['project', 'queueRender', true, false],
+  ['project', 'queueRender', false, true], ['layer', 'add', false, true],
+]) assert.equal(gate.aeNeedsUndoGroup({ operation, action, renderNow }), expected, `${operation}/${action}`);
 console.log('Frame preview: native precision, isolated queue, and failure cleanup passed.');

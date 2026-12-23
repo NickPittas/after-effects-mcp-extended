@@ -12,7 +12,7 @@ import { AE_HARNESS_SYSTEM_PROMPT, AE_OPERATION_PARAMETER_GUIDE, AE_TEXT_ANIMATO
 // Create an MCP server
 const server = new McpServer({
   name: "AfterEffectsServer",
-  version: "1.10.16"
+  version: "1.10.17"
 }, {
   instructions: AE_HARNESS_SYSTEM_PROMPT
 });
@@ -1097,10 +1097,34 @@ const afterEffectsOperationActions: Record<string, readonly string[]> = {
   project: ["get", "new", "open", "media", "getItem", "updateItem", "import", "relink", "reload", "interpret", "proxy", "dependencies", "manifest", "cleanup", "createFolder", "save", "queueRender"],
   render: ["get", "add", "templates", "queueInAME", "show", "render", "update", "duplicate", "remove", "addOutput", "getOutput", "updateOutput", "removeOutput", "applyTemplate", "saveTemplate"],
   frame: ["copy", "capture"],
+  batch: ["run"],
 };
 const afterEffectsActionContract = Object.entries(afterEffectsOperationActions)
   .map(([operation, actions]) => `${operation}=${actions.join("|")}`)
   .join("; ");
+
+function defaultCommandTimeout(operation: string, action: string, parameters: Record<string, unknown>): number {
+  if (operation === "render" && action === "render") return 3600000;
+  if (operation === "frame" && action === "capture") return 120000;
+  if (operation === "inspect") return 60000;
+  if (operation === "layer" && action === "replaceSource" && Array.isArray(parameters.replacements)) return 120000;
+  return 30000;
+}
+
+// Rejects a bad batch before anything reaches After Effects, and returns the
+// time the whole list may need.
+function validateBatch(parameters: Record<string, unknown>): number {
+  const commands = parameters.commands;
+  if (!Array.isArray(commands) || !commands.length) throw new Error("batch/run requires a nonempty commands array.");
+  if (commands.length > 50) throw new Error("batch/run accepts at most 50 commands.");
+  return commands.reduce((total: number, command: any, index: number) => {
+    const actions = command?.operation === "batch" ? undefined : afterEffectsOperationActions[command?.operation];
+    if (!actions || !actions.includes(command.action)) {
+      throw new Error(`Command ${index + 1}: unsupported operation/action '${command?.operation}/${command?.action}'.`);
+    }
+    return total + defaultCommandTimeout(command.operation, command.action, command.parameters || {});
+  }, 0);
+}
 
 server.tool(
   "after-effects",
@@ -1118,7 +1142,8 @@ server.tool(
       "composition",
       "project",
       "render",
-      "frame"
+      "frame",
+      "batch"
     ]).describe("Capability area to use."),
     action: z.string().describe("Action permitted for the chosen operation. Composition uses create for creation; add is invalid for composition. Valid pairs are listed in the tool description."),
     parameters: z.record(z.string(), z.unknown()).optional().describe(
@@ -1133,34 +1158,33 @@ server.tool(
         throw new Error(`Unsupported action '${action}' for operation '${operation}'. Valid actions: ${allowedActions.join(", ")}.`);
       }
       const requestedTimeout = Number(parameters.timeoutMs);
-      const defaultTimeout = operation === "render" && action === "render"
-        ? 3600000
-        : operation === "frame" && action === "capture"
-          ? 120000
-        : operation === "inspect"
-          ? 60000
-          : operation === "layer" && action === "replaceSource" && Array.isArray(parameters.replacements)
-            ? 120000
-            : 30000;
+      const defaultTimeout = operation === "batch"
+        ? validateBatch(parameters)
+        : defaultCommandTimeout(operation, action, parameters);
       const timeoutMs = Math.min(3600000, Math.max(1000, Number.isFinite(requestedTimeout) ? requestedTimeout : defaultTimeout));
       assertBridgeAvailable();
       releaseBridge = await acquireBridgeLock(timeoutMs + 15000);
       const commandId = createBridgeCommandId();
       clearResultsFile(commandId);
-      writeCommandFile("aeCommand", { operation, action, ...parameters }, commandId, timeoutMs);
+      writeCommandFile("aeCommand", { ...parameters, operation, action }, commandId, timeoutMs);
       const result = await waitForBridgeResult("aeCommand", commandId, timeoutMs, 250);
       const content: any[] = [{ type: "text", text: result }];
 
-      if (operation === "frame" && action === "capture") {
+      if (operation === "batch" || (operation === "frame" && action === "capture")) {
         try {
           const parsed = JSON.parse(result);
-          const imagePath = parsed?.data?.path ?? parsed?.path;
-          if (parsed.status === "success" && imagePath && fs.existsSync(imagePath)) {
-            content.push({
-              type: "image",
-              data: fs.readFileSync(imagePath).toString("base64"),
-              mimeType: "image/png"
-            });
+          const outputs = operation === "batch"
+            ? (parsed?.data?.results ?? []).filter((entry: any) => entry.operation === "frame" && entry.status === "success")
+            : parsed.status === "success" ? [parsed] : [];
+          for (const output of outputs) {
+            const imagePath = output?.data?.path ?? output?.path;
+            if (imagePath && fs.existsSync(imagePath)) {
+              content.push({
+                type: "image",
+                data: fs.readFileSync(imagePath).toString("base64"),
+                mimeType: "image/png"
+              });
+            }
           }
         } catch {
           // Keep the structured text result if image loading fails.
