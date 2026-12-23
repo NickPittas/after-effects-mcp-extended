@@ -2,6 +2,24 @@ param()
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$bridgeDirectory = $env:AE_MCP_BRIDGE_DIR
+$bridgePathLabel = "AE_MCP_BRIDGE_DIR"
+if ($null -eq $bridgeDirectory) {
+    $bridgeDirectory = [Environment]::GetFolderPath('MyDocuments')
+    $bridgePathLabel = "Windows Known Folder MyDocuments"
+}
+if ([string]::IsNullOrWhiteSpace($bridgeDirectory) -or $bridgeDirectory.IndexOf([char]0) -ge 0 -or $bridgeDirectory -match '[\r\n]') {
+    throw "$bridgePathLabel must be a nonempty absolute path without NUL or newline characters."
+}
+$driveRootedBridgePath = $bridgeDirectory -match '^[A-Za-z]:[\\/]'
+$uncBridgePath = [regex]::Match($bridgeDirectory, '^(?:\\\\|//)([^\\/]+)[\\/]([^\\/]+)(?:[\\/]|$)')
+$fullyQualifiedUncBridgePath = $uncBridgePath.Success -and $uncBridgePath.Groups[1].Value -notin @(".", "?") -and $uncBridgePath.Groups[2].Value.Length -gt 0
+if (-not ($driveRootedBridgePath -or $fullyQualifiedUncBridgePath)) {
+    throw "$bridgePathLabel must be a fully qualified Windows path (drive-rooted or UNC)."
+}
+if ($bridgePathLabel -eq "Windows Known Folder MyDocuments") {
+    $bridgeDirectory = Join-Path $bridgeDirectory "ae-mcp-bridge"
+}
 $cepSource = Join-Path $repoRoot "cep"
 $chatBinary = Join-Path $repoRoot "dist\after-effects-codex-chat.exe"
 $mcpBinary = Join-Path $repoRoot "dist\after-effects-mcp-extended.exe"
@@ -42,7 +60,7 @@ for ($attempt = 0; $attempt -lt 20; $attempt++) {
     if (-not $remaining) { break }
     Start-Sleep -Milliseconds 150
 }
-$hostLock = Join-Path $env:USERPROFILE "Documents\ae-mcp-bridge\codex-chat\host.lock"
+$hostLock = Join-Path (Join-Path $bridgeDirectory "codex-chat") "host.lock"
 $remainingCompanion = Get-CimInstance Win32_Process | Where-Object {
     $_.ExecutablePath -and $_.ExecutablePath.EndsWith("after-effects-codex-chat.exe", [System.StringComparison]::OrdinalIgnoreCase)
 }

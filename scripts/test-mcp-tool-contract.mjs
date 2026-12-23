@@ -46,7 +46,7 @@ async function verifyCommandOwner(ownerValue, expectedOwner) {
   await fs.mkdir(bridgeDirectory, {recursive:true});
   await fs.writeFile(heartbeatPath, JSON.stringify({updatedAt:Date.now(),state:"ready",autoRun:true,instanceId:"contract-test"}));
 
-  const env = {USERPROFILE:testHome,HOME:testHome};
+  const env = {USERPROFILE:testHome,HOME:testHome,AE_MCP_BRIDGE_DIR:bridgeDirectory};
   if (ownerValue !== undefined) env.AE_MCP_CHAT_OWNER_PID = ownerValue;
   const ownerClient = new Client({name:"ae-owner-contract-test",version:"1.0"});
   const ownerTransport = new StdioClientTransport({

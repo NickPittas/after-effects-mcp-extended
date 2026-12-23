@@ -4,6 +4,7 @@ import { execFileSync, execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { getAeBridgeDirectory } from './build/ae-bridge-path.js';
 
 // ES Modules replacement for __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -60,7 +61,7 @@ const destinationFolder = isMac
   : path.join(afterEffectsPath, 'Support Files', 'Scripts', 'ScriptUI Panels');
 const destinationScript = path.join(destinationFolder, 'mcp-bridge-auto.jsx');
 const chatHostScript = path.join(__dirname, 'build', 'chat-host.js');
-const developmentBinFolder = path.join(process.env.USERPROFILE || '', 'Documents', 'ae-mcp-bridge', 'bin');
+const developmentBinFolder = path.join(getAeBridgeDirectory(), 'bin');
 const developmentChatTarget = path.join(developmentBinFolder, 'chat-host.js');
 const releaseFolder = path.join(process.env.APPDATA || '', 'AfterEffectsMCP');
 const standaloneMcpSource = path.join(__dirname, 'dist', 'after-effects-mcp-extended.exe');

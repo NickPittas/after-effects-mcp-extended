@@ -135,6 +135,8 @@ assert.match(piExtension, /ae_bridge_status\.json/);
 const harnessPrompt = fs.readFileSync("src/ae-harness-prompt.ts", "utf8");
 assert.match(harnessPrompt, /ServerName.*AfterEffectsMCP/);
 assert.match(harnessPrompt, /ToolName.*after-effects/);
+assert.match(harnessPrompt, /approval rejection, unavailable bridge, or transport failure, report the exact error and end the turn/);
+assert.match(harnessPrompt, /Do not attempt computer use, shell commands, filesystem edits, alternate connectors, generated scripts/);
 
 const bridgePanel = fs.readFileSync("src/scripts/mcp-bridge-auto.jsx", "utf8");
 assert.match(bridgePanel, /layer: \["get", "add", "update", "replaceSource"/);

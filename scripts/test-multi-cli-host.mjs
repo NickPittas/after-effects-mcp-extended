@@ -24,6 +24,7 @@ function writeHeartbeat() {
 }
 writeHeartbeat();
 let bridgePaused = false;
+let captureMissingComposition = false;
 const fakeBridge = setInterval(() => {
   writeHeartbeat();
   if (bridgePaused) return;
@@ -39,6 +40,7 @@ const fakeBridge = setInterval(() => {
       data: { name: "Fixture Project", numItems: 0, items: [] },
       _commandExecuted: command.command,
       _commandId: command.id,
+      ...(captureMissingComposition && command.args?.operation === "frame" ? { status: "error", message: "Error: Composition not found." } : {}),
     }));
   } catch {}
 }, 50);
@@ -86,6 +88,7 @@ if (provider === "opencode" && args[0] === "auth") { console.log("anthropic api 
 if (args[0] === "mcp") { console.log("AfterEffectsMCP ready"); process.exit(0); }
 if (provider === "codex" && args[0] === "login") { console.log("Logged in"); process.exit(0); }
 if (provider === "codex" && args[0] === "app-server") {
+  fs.appendFileSync(path.join(process.env.USERPROFILE,"codex-starts.jsonl"),JSON.stringify({pid:process.pid,args})+"\\n");
   const readline = await import("node:readline");
   let fixtureTurnTimer;
   let threadSequence=0;
@@ -104,6 +107,19 @@ if (provider === "codex" && args[0] === "app-server") {
       const prompt=JSON.stringify(request.params.input);
       if (prompt.includes("START_BLOCK_FIXTURE")) return;
       console.log(JSON.stringify({method:"turn/started",params:{turn:result.turn}}));
+      if (prompt.includes("AE_FATAL_FIXTURE") || prompt.includes("AE_TIMEOUT_FIXTURE") || prompt.includes("AE_PARAMETER_FIXTURE")) {
+        const timeout = prompt.includes("AE_TIMEOUT_FIXTURE");
+        const fatal = timeout || prompt.includes("AE_FATAL_FIXTURE");
+        const item = {id:timeout?"ae-timeout-tool":fatal?"ae-fatal-tool":"ae-parameter-tool",type:"mcpToolCall",server:"AfterEffectsMCP",tool:"after-effects",arguments:{operation:"composition",action:"create"}};
+        console.log(JSON.stringify({method:"item/started",params:{item}}));
+        const outcome=timeout?{status:"completed",result:{content:[{type:"text",text:JSON.stringify({error:"Timed out waiting for bridge result for command 'aeCommand'."})}]}}:{status:"failed",error:{message:fatal?"MCP tool call requires approval, but approval policy is never":"Invalid composition width"}};
+        console.log(JSON.stringify({method:"item/completed",params:{item:{...item,...outcome}}}));
+        if (fatal) {
+          fixtureTurnTimer=setTimeout(()=>fs.writeFileSync(path.join(process.env.USERPROFILE,"fallback-attempt.txt"),"unexpected fallback"),1500);
+          console.log(JSON.stringify({id:request.id,result}));
+          return;
+        }
+      }
       fixtureTurnTimer=setTimeout(() => {
         console.log(JSON.stringify({method:"item/agentMessage/delta",params:{itemId:"fixture-message",delta:"Codex response"}}));
         console.log(JSON.stringify({method:"turn/completed",params:{turn:{id:"codex-turn",status:"completed"}}}));
@@ -208,6 +224,7 @@ const env = {
   HOMEDRIVE: path.parse(fakeHome).root.replace(/\\$/, ""),
   HOMEPATH: fakeHome.slice(path.parse(fakeHome).root.length - 1),
   PATH: fakeBin + path.delimiter + process.env.PATH,
+  AE_MCP_BRIDGE_DIR: bridgeDir,
   AE_MCP_CLAUDE_EXECUTABLE: path.join(fakeBin, "claude.cmd"),
   AE_MCP_CODEX_EXECUTABLE: path.join(fakeBin, "codex.cmd"),
   AE_MCP_AGY_EXECUTABLE: path.join(fakeBin, "agy.cmd"),
@@ -255,6 +272,7 @@ try {
       const turn = JSON.parse(fs.readFileSync(path.join(fakeHome,"codex-turns.jsonl"),"utf8").trim());
       assert.equal(turn.model,"fixture-model");
       assert.equal(turn.effort,"high");
+      assert.match(JSON.stringify(turn.input), /stop using tools for this task/);
     }
     if (provider === "agy") {
       const aeTool = result.activityLog.find((entry) => entry.label === "After Effects");
@@ -268,6 +286,39 @@ try {
       assert(firstText.sequence < tool.sequence && tool.sequence < secondText.sequence, "Pi timeline order is not text, tool, text");
     }
   }
+  request("selectProvider", {providerId:"codex"});
+  await waitFor(value=>value.provider==="codex"&&value.cliStatus==="ready"&&!value.busy,"Codex reliability fixtures");
+  const startsPath = path.join(fakeHome,"codex-starts.jsonl");
+  const starts = () => fs.readFileSync(startsPath,"utf8").trim().split(/\r?\n/).map(line=>JSON.parse(line));
+  const approvalMode = () => starts().at(-1).args.find(arg=>arg.includes("default_tools_approval_mode"));
+  assert.match(approvalMode(), /approve/);
+  request("updateSettings", {trustAfterEffectsMcp:false,noApprovalPrompts:false});
+  await waitFor(value=>!value.busy&&value.trustAfterEffectsMcp===false&&/prompt/.test(approvalMode()),"untrusted server policy restart");
+  request("updateSettings", {trustAfterEffectsMcp:true,noApprovalPrompts:true});
+  await waitFor(value=>!value.busy&&value.trustAfterEffectsMcp===true&&/approve/.test(approvalMode()),"trusted server policy restart");
+  captureMissingComposition = true;
+  const countTurns = () => fs.readFileSync(path.join(fakeHome,"codex-turns.jsonl"),"utf8").trim().split(/\r?\n/).length;
+  let turnCount = countTurns();
+  request("send", {prompt:"EMPTY_PROJECT_VIEWER_FIXTURE",viewerRequested:true});
+  const viewerResult = await waitFor(value=>!value.busy&&countTurns()>turnCount&&value.transcript.some(entry=>entry.text==="EMPTY_PROJECT_VIEWER_FIXTURE"),"empty-project viewer send");
+  assert(!viewerResult.transcript.some(entry=>entry.text.includes("Composition not found")),"Empty composition produced a viewer error bubble");
+  captureMissingComposition = false;
+  request("send", {prompt:"AE_PARAMETER_FIXTURE"});
+  await waitFor(value=>!value.busy&&value.statusText==="Ready"&&value.activityLog.some(entry=>entry.id==="ae-parameter-tool"&&entry.status==="failed")&&value.transcript.some(entry=>entry.text==="AE_PARAMETER_FIXTURE"),"recoverable parameter failure");
+  request("send", {prompt:"AE_FATAL_FIXTURE"});
+  const fatalResult=await waitFor(value=>!value.busy&&value.statusText==="Stopped after After Effects MCP failure","fatal MCP shutdown",10000);
+  assert.match(fatalResult.error,/MCP tool call requires approval, but approval policy is never/);
+  assert(fatalResult.transcript.some(entry=>entry.role==="system"&&entry.text.includes("MCP tool call requires approval")));
+  await new Promise(resolve=>setTimeout(resolve,1600));
+  assert(!fs.existsSync(path.join(fakeHome,"fallback-attempt.txt")),"Fatal failure left the fake app-server executing fallback work");
+  turnCount=countTurns();
+  request("send", {prompt:"AFTER_FATAL_FIXTURE"});
+  await waitFor(value=>!value.busy&&countTurns()>turnCount&&value.transcript.some(entry=>entry.text==="AFTER_FATAL_FIXTURE"),"fresh turn after fatal shutdown");
+  request("send", {prompt:"AE_TIMEOUT_FIXTURE"});
+  const timeoutResult=await waitFor(value=>!value.busy&&value.statusText==="Stopped after After Effects MCP failure"&&String(value.error).includes("Timed out waiting for bridge result"),"legacy completed timeout envelope stops turn",10000);
+  assert(timeoutResult.transcript.some(entry=>entry.role==="system"&&entry.text.includes("Timed out waiting for bridge result")));
+  request("selectProvider", {providerId:"opencode"});
+  await waitFor(value=>value.provider==="opencode"&&!value.busy,"return to OpenCode fixtures");
   try { fs.unlinkSync(commandPath); } catch {}
   request("send", { prompt: "STOP_FIXTURE" });
   await waitFor((value) => value.provider === "opencode" && value.busy, "long-running OpenCode fixture");

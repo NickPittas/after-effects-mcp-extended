@@ -4,6 +4,7 @@ import { execSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { getAeBridgeDirectory } from "./ae-bridge-path.js";
 import { z } from "zod";
 import { fileURLToPath } from 'url';
 import { AE_HARNESS_SYSTEM_PROMPT, AE_OPERATION_PARAMETER_GUIDE, AE_TEXT_ANIMATOR_GUIDE } from "./ae-harness-prompt.js";
@@ -11,7 +12,7 @@ import { AE_HARNESS_SYSTEM_PROMPT, AE_OPERATION_PARAMETER_GUIDE, AE_TEXT_ANIMATO
 // Create an MCP server
 const server = new McpServer({
   name: "AfterEffectsServer",
-  version: "1.10.15"
+  version: "1.10.16"
 }, {
   instructions: AE_HARNESS_SYSTEM_PROMPT
 });
@@ -29,11 +30,10 @@ const __dirname = path.dirname(__filename);
 const SCRIPTS_DIR = path.join(__dirname, "scripts");
 const TEMP_DIR = path.join(__dirname, "temp");
 
-// Get the correct directory for AE bridge files
-// Use ~/Documents/ae-mcp-bridge for reliable cross-process access
+// Get the correct directory for AE bridge files. Windows resolves the Known
+// Folder MyDocuments; other platforms retain the conventional home/Documents path.
 function getAETempDir(): string {
-  const homeDir = os.homedir();
-  const bridgeDir = path.join(homeDir, 'Documents', 'ae-mcp-bridge');
+  const bridgeDir = getAeBridgeDirectory();
   // Ensure the directory exists
   if (!fs.existsSync(bridgeDir)) {
     fs.mkdirSync(bridgeDir, { recursive: true });

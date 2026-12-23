@@ -104,7 +104,13 @@
   elements.emptyCopy = document.getElementById("emptyCopy");
 
   function normalizeSystemPath(value) {
-    var result = decodeURIComponent(String(value || ""));
+    var result = String(value || "");
+    if (/^file:/i.test(result)) {
+      try { result = decodeURIComponent(result); } catch (error) { /* Preserve literal percent characters in filesystem paths. */ }
+    }
+    result = result.replace(/^file:\/\/([^/]+)/i, function (match, authority) {
+      return /^[A-Za-z]:$/.test(authority) ? match : "//" + authority;
+    });
     result = result.replace(/^file:\/\//i, "");
     if (/^\/[A-Za-z]:/.test(result)) result = result.slice(1);
     return result.replace(/\\/g, "/");
@@ -119,8 +125,23 @@
   var bridgeResultPath = documentsPath + "/ae-mcp-bridge/ae_mcp_result.json";
 
   function ensureFolder(folderPath) {
-    var parts = folderPath.replace(/\\/g, "/").split("/");
-    var current = /^[A-Za-z]:$/.test(parts[0]) ? parts.shift() + "/" : "";
+    var normalized = String(folderPath || "").replace(/\\/g, "/");
+    var current = "";
+    var parts = [];
+    if (/^[A-Za-z]:\//.test(normalized)) {
+      current = normalized.slice(0, 3);
+      parts = normalized.slice(3).split("/");
+    } else if (normalized.indexOf("//") === 0) {
+      var uncParts = normalized.slice(2).split("/");
+      if (uncParts.length < 2 || !uncParts[0] || !uncParts[1]) throw new Error("Unable to create the bridge folder: UNC paths must include a server and share.");
+      current = "//" + uncParts.shift() + "/" + uncParts.shift();
+      parts = uncParts;
+    } else if (normalized.indexOf("/") === 0) {
+      current = "/";
+      parts = normalized.slice(1).split("/");
+    } else {
+      parts = normalized.split("/");
+    }
     parts.forEach(function (part) {
       if (!part) return;
       current += (current && current.slice(-1) !== "/" ? "/" : "") + part;
@@ -202,7 +223,7 @@
     if (!force && Date.now() - lastCepHeartbeatWrite < 700) return;
     lastCepHeartbeatWrite = Date.now();
     var heartbeat = {
-      version: "1.10.15",
+      version: "1.10.16",
       state: stateName || (bridgeHostBusy ? "checking" : "ready"),
       autoRun: bridgeEnabled && stateName !== "closed",
       instanceId: bridgeInstanceId,
@@ -441,7 +462,7 @@
     elements.bridgeAutoRun.disabled = Boolean(legacyActive || bridgeHostBusy);
     elements.bridgeCheckButton.disabled = Boolean(legacyActive || !bridgeEnabled || bridgeHostBusy);
     elements.bridgeEngineText.textContent = legacyActive ? "Standalone ScriptUI" : "Integrated CEP";
-    elements.bridgeVersionText.textContent = heartbeat && heartbeat.version || "1.10.15";
+    elements.bridgeVersionText.textContent = heartbeat && heartbeat.version || "1.10.16";
     elements.bridgeCommandPath.textContent = documentsPath + "/ae-mcp-bridge/ae_command.json";
     var command = bridgeCommandRecord();
     var result = bridgeResultRecord();

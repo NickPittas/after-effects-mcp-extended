@@ -19,6 +19,7 @@ import {
 } from "./cli-providers.js";
 import { AE_HARNESS_SYSTEM_PROMPT } from "./ae-harness-prompt.js";
 import { DEFAULT_MODEL_CHOICE, discoverCliModels, normalizeModelChoice, validateModelChoice, type ModelChoice, type ModelCatalog } from "./cli-models.js";
+import { getAeBridgeDirectory } from "./ae-bridge-path.js";
 
 type TranscriptRole = "user" | "assistant" | "system";
 
@@ -90,6 +91,7 @@ type ChatRequest = {
   contextError?: string | null;
   viewerPath?: string;
   viewerRequested?: boolean;
+  viewerSkipped?: boolean;
   viewerError?: string | null;
   attachAeUi?: boolean;
   trustAfterEffectsMcp?: boolean;
@@ -99,8 +101,9 @@ type ChatRequest = {
   modelChoice?: ModelChoice;
 };
 
-const VERSION = "1.10.15";
-const CHAT_DIR = path.join(os.homedir(), "Documents", "ae-mcp-bridge", "codex-chat");
+const VERSION = "1.10.16";
+const AE_BRIDGE_DIR = getAeBridgeDirectory();
+const CHAT_DIR = path.join(AE_BRIDGE_DIR, "codex-chat");
 const REQUEST_DIR = path.join(CHAT_DIR, "requests");
 const ATTACHMENT_DIR = path.join(CHAT_DIR, "attachments");
 const STATE_PATH = path.join(CHAT_DIR, "state.json");
@@ -110,7 +113,6 @@ const LOG_PATH = path.join(CHAT_DIR, "host.log");
 const MCP_CONFIG_PATH = path.join(CHAT_DIR, "provider-mcp.json");
 const PI_SESSION_DIR = path.join(CHAT_DIR, "pi-sessions");
 const AE_SYSTEM_PROMPT_PATH = path.join(CHAT_DIR, "after-effects-system-prompt.md");
-const AE_BRIDGE_DIR = path.join(os.homedir(), "Documents", "ae-mcp-bridge");
 const AE_COMMAND_PATH = path.join(AE_BRIDGE_DIR, "ae_command.json");
 const AE_RESULT_PATH = path.join(AE_BRIDGE_DIR, "ae_mcp_result.json");
 const AE_COMMAND_LOCK_PATH = path.join(AE_BRIDGE_DIR, "ae_command.lock");
@@ -521,6 +523,10 @@ async function prepareAfterEffectsRequest(request: ChatRequest, generation: numb
   // the request needs it. A mandatory hidden inspection here used to block
   // every chat message while AE was busy or changing projects.
   if (request.viewerRequested) {
+    if (contextProvesNoActiveComposition(request.context)) {
+      prepared.viewerSkipped = true;
+      return prepared;
+    }
     try {
       const capture = await runAeBridgeCommand("frame", "capture", {}, 120000, generation);
       const viewerPath = capture?.data?.path || capture?.path;
@@ -528,10 +534,78 @@ async function prepareAfterEffectsRequest(request: ChatRequest, generation: numb
       else prepared.viewerError = "After Effects completed the viewer capture but did not return an image path.";
     } catch (error) {
       if (error instanceof CancelledChatRequest) throw error;
-      prepared.viewerError = String(error);
+      const captureError = String(error);
+      if (isMissingActiveCompositionError(captureError)) prepared.viewerSkipped = true;
+      else prepared.viewerError = captureError;
     }
   }
   return prepared;
+}
+
+function contextProvesNoActiveComposition(context: Record<string, unknown> | undefined): boolean {
+  return Boolean(context && Object.prototype.hasOwnProperty.call(context, "composition") && context.composition == null);
+}
+
+function isMissingActiveCompositionError(error: string): boolean {
+  return /(?:^|\b)(?:Error:\s*)?Composition not found\./i.test(error)
+    || /no active composition|no composition found with name .+ and no active composition/i.test(error);
+}
+
+function mcpFailureText(item: any): string {
+  const contentText = (value: any): string => {
+    if (typeof value === "string") return value;
+    if (!Array.isArray(value)) return "";
+    return value.map((part) => typeof part?.text === "string" ? part.text : "").filter(Boolean).join("\n");
+  };
+  const candidates = [
+    item?.error,
+    item?.result?.error,
+    item?.result?.message,
+    item?.result?.content,
+    item?.content,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+    if (typeof candidate?.message === "string" && candidate.message.trim()) return candidate.message.trim();
+    const text = contentText(candidate);
+    if (text.trim()) return text.trim();
+  }
+  return "AfterEffectsMCP reported a failed tool call.";
+}
+
+function structuredMcpTimeout(item: any): string | null {
+  const contents = [item?.result?.content, item?.content];
+  for (const content of contents) {
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (typeof part?.text !== "string") continue;
+      try {
+        const parsed = JSON.parse(part.text);
+        const error = typeof parsed?.error === "string" ? parsed.error : typeof parsed?.message === "string" ? parsed.message : "";
+        if (/Timed out waiting for bridge result for command\s+['\"]/i.test(error)) return error;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function isFatalAfterEffectsMcpFailure(item: any): string | null {
+  if (item?.type !== "mcpToolCall" || String(item.server || "").toLowerCase() !== "aftereffectsmcp") return null;
+  const structuredTimeout = structuredMcpTimeout(item);
+  const failed = ["failed", "error"].includes(String(item.status || "").toLowerCase())
+    || Boolean(item.error)
+    || item.result?.isError === true
+    || item.isError === true
+    || Boolean(structuredTimeout);
+  if (!failed) return null;
+  const error = structuredTimeout || mcpFailureText(item);
+  const approvalRejected = /MCP tool call requires approval.{0,160}approval policy(?: is)?\s+never/i.test(error);
+  const bridgeUnavailable = /\b(?:After Effects )?bridge(?: Auto-run)?(?: is)?\s+(?:unavailable|not available|not connected|disconnected|not running|paused|disabled|off)\b/i.test(error)
+    || /\bAuto-run is disabled\b/i.test(error);
+  const transportFailure = /\b(?:transport|connection|MCP server)\b.{0,120}\b(?:error|failed|failure|closed|lost|disconnected|unavailable|timed out|timeout)\b/i.test(error)
+    || /\b(?:error|failed|failure|closed|lost|disconnected|unavailable|timed out|timeout)\b.{0,120}\b(?:transport|connection|MCP server)\b/i.test(error)
+    || /Timed out waiting for the After Effects bridge|Timed out waiting for bridge result for command\s+['\"]|After Effects did not complete .+ within \d+ ms/i.test(error);
+  return approvalRejected || bridgeUnavailable || transportFailure ? error : null;
 }
 state.trustAfterEffectsMcp = savedSettings.trustAfterEffectsMcp !== false;
 state.noApprovalPrompts = savedSettings.noApprovalPrompts !== false;
@@ -603,7 +677,7 @@ function findBundledMcpExecutable(): string | null {
   const candidates = [
     path.join(process.env.APPDATA || "", "AfterEffectsMCP", "after-effects-mcp-extended.exe"),
     path.join(path.dirname(process.execPath), "after-effects-mcp-extended.exe"),
-    path.join(os.homedir(), "Documents", "ae-mcp-bridge", "bin", "after-effects-mcp-extended.exe"),
+    path.join(AE_BRIDGE_DIR, "bin", "after-effects-mcp-extended.exe"),
   ];
   return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || null;
 }
@@ -643,6 +717,8 @@ class AppServerClient {
   private process: ChildProcessWithoutNullStreams | null = null;
   private stoppingProcess: ChildProcessWithoutNullStreams | null = null;
   private startPromise: Promise<void> | null = null;
+  private shutdownPromise: Promise<void> | null = null;
+  private startedTrustAfterEffectsMcp: boolean | null = null;
   private nextId = 1;
   private pending = new Map<number, {
     resolve: (value: any) => void;
@@ -654,6 +730,10 @@ class AppServerClient {
   private recoveringProtocol = false;
 
   async start(): Promise<void> {
+    if (this.shutdownPromise) {
+      try { await this.shutdownPromise; } catch { /* Retry termination below before starting a replacement. */ }
+    }
+    if (this.stoppingProcess) await this.shutdown("Retry stopping Codex before restart");
     if (this.startPromise) return this.startPromise;
     if (this.process && !this.process.killed) return;
     this.startPromise = this.startInternal();
@@ -667,12 +747,18 @@ class AppServerClient {
   private async startInternal(): Promise<void> {
     if (!state.cliPath && !checkCodex()) throw new Error("Codex CLI is not installed.");
 
-    const child = spawnCli(state.cliPath!, ["app-server", "--listen", "stdio://", "-c", `mcp_servers.AfterEffectsMCP.env.AE_MCP_CHAT_OWNER_PID="${process.pid}"`], {
+    const toolsApprovalMode = state.trustAfterEffectsMcp ? "approve" : "prompt";
+    const child = spawnCli(state.cliPath!, [
+      "app-server", "--listen", "stdio://",
+      "-c", `mcp_servers.AfterEffectsMCP.default_tools_approval_mode="${toolsApprovalMode}"`,
+      "-c", `mcp_servers.AfterEffectsMCP.env.AE_MCP_CHAT_OWNER_PID="${process.pid}"`,
+    ], {
       cwd: os.homedir(),
       env: { ...process.env, AE_MCP_CHAT_OWNER_PID: String(process.pid) },
       stdio: ["pipe", "pipe", "pipe"],
     }) as ChildProcessWithoutNullStreams;
     this.process = child;
+    this.startedTrustAfterEffectsMcp = state.trustAfterEffectsMcp;
     child.stderr.on("data", (chunk) => {
       const text = String(chunk).trim();
       if (!text) return;
@@ -691,6 +777,7 @@ class AppServerClient {
       if (this.process !== child) return;
       const interruptedTurn = state.busy;
       this.process = null;
+      this.startedTrustAfterEffectsMcp = null;
       this.rejectPending(new Error(`Codex app-server stopped (${code ?? "unknown"})`));
       if (interruptedTurn) {
         state.threadId = null;
@@ -730,6 +817,15 @@ class AppServerClient {
     this.notify("initialized", {});
     await this.readAccount();
     if (state.cliStatus === "ready") await this.ensureThread();
+  }
+
+  async ensureTrustSetting(expectedGeneration = conversationGeneration): Promise<void> {
+    if (this.startPromise) await this.startPromise.catch(() => undefined);
+    if (expectedGeneration !== conversationGeneration) return;
+    if (!this.process || this.startedTrustAfterEffectsMcp === state.trustAfterEffectsMcp || state.busy) return;
+    await this.shutdown("After Effects MCP trust setting changed");
+    if (expectedGeneration !== conversationGeneration) return;
+    await this.start();
   }
 
   private send(message: unknown): void {
@@ -898,6 +994,10 @@ class AppServerClient {
       ? `\n\nAfter Effects context status: ${request.contextError} Continue with the request and inspect After Effects through the MCP when needed.`
       : "";
     input.push({ type: "text", text: `${prompt}${contextText}${contextNotice}` });
+    input.push({
+      type: "text",
+      text: "After Effects tool safety for this turn: If AfterEffectsMCP reports an approval rejection, unavailable or paused bridge, or transport failure, state the exact error and stop using tools for this task. Do not retry around it or switch to scripts, shell, files, desktop/computer use, or another connector. Only correct ordinary invalid tool parameters.",
+    });
     let viewerAttached = false;
     if (request.viewerPath) {
       const viewerPath = normalizeAttachmentPath(request.viewerPath);
@@ -909,7 +1009,7 @@ class AppServerClient {
         appendTranscript("system", `Viewer capture was created but could not be attached: ${viewerPath}`);
       }
     }
-    if (request.viewerRequested && !viewerAttached) {
+    if (request.viewerRequested && !request.viewerSkipped && !viewerAttached) {
       appendTranscript("system", request.viewerError || "Viewer was requested, but After Effects did not return a frame.");
       input.push({
         type: "text",
@@ -992,6 +1092,17 @@ class AppServerClient {
   }
 
   async shutdown(label: string): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    const stopping = this.shutdownInternal(label);
+    this.shutdownPromise = stopping;
+    try {
+      await stopping;
+    } finally {
+      if (this.shutdownPromise === stopping) this.shutdownPromise = null;
+    }
+  }
+
+  private async shutdownInternal(label: string): Promise<void> {
     const child = this.process || this.stoppingProcess;
     if (child) {
       this.intentionallyStopped.add(child);
@@ -1006,6 +1117,7 @@ class AppServerClient {
     state.activeTurnId = null;
     state.busy = false;
     state.approval = null;
+    this.startedTrustAfterEffectsMcp = null;
     saveSettings();
   }
 
@@ -1190,9 +1302,44 @@ class AppServerClient {
       }
       this.assistantEntry = null;
     } else if (message.method === "item/completed" && state.busy) {
-      completeActivityEvent(params.item);
-      state.statusText = "Codex is thinking...";
-      state.activity = { kind: "thinking", label: "Thinking" };
+      const item = params.item;
+      completeActivityEvent(item);
+      const fatalError = isFatalAfterEffectsMcpFailure(item);
+      if (fatalError) {
+        state.error = fatalError;
+        state.statusText = "Stopping after After Effects MCP failure";
+        state.activity = { kind: "error", label: "After Effects MCP failed", detail: fatalError.slice(0, 500) };
+        appendTranscript("system", `AfterEffectsMCP failed; the turn is being stopped. Exact error: ${fatalError}`);
+        conversationGeneration++;
+        discardQueuedSendRequests();
+        cancelOwnedPendingAeCommand();
+        const failureGeneration = conversationGeneration;
+        const fatalShutdown = this.shutdown("AfterEffectsMCP tool failure").then(() => {
+          cancelOwnedPendingAeCommand();
+          if (failureGeneration !== conversationGeneration || state.busy) return;
+          state.error = fatalError;
+          state.statusText = "Stopped after After Effects MCP failure";
+          state.activity = { kind: "error", label: "After Effects MCP failed", detail: fatalError.slice(0, 500) };
+          saveState();
+        }).catch((error) => {
+          cancelOwnedPendingAeCommand();
+          logHostError("After Effects MCP failure stop failed", error);
+          if (failureGeneration !== conversationGeneration) return;
+          state.error = `${fatalError}\nUnable to confirm Codex stopped: ${String(error)}`;
+          state.statusText = "Unable to confirm Codex stopped";
+          state.activity = { kind: "error", label: "Stop failed", detail: String(error).slice(0, 500) };
+          saveState();
+        });
+        if (!controlInProgress) {
+          const guardedShutdown = fatalShutdown.finally(() => {
+            if (controlInProgress === guardedShutdown) controlInProgress = null;
+          });
+          controlInProgress = guardedShutdown;
+        }
+      } else {
+        state.statusText = "Codex is thinking...";
+        state.activity = { kind: "thinking", label: "Thinking" };
+      }
     } else if (message.method === "item/mcpToolCall/progress") {
       const itemId = String(params.itemId || params.id || "");
       for (let index = state.activityLog.length - 1; index >= 0; index--) {
@@ -1470,7 +1617,7 @@ function findPiExtensionPath(): string | null {
   const candidates = [
     path.join(path.dirname(process.execPath), "pi-after-effects-extension.ts"),
     path.join(process.env.APPDATA || "", "AfterEffectsMCP", "pi-after-effects-extension.ts"),
-    path.join(os.homedir(), "Documents", "ae-mcp-bridge", "bin", "pi-after-effects-extension.ts"),
+    path.join(AE_BRIDGE_DIR, "bin", "pi-after-effects-extension.ts"),
     path.join(process.cwd(), "assets", "pi-after-effects-extension.ts"),
   ];
   return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || null;
@@ -1628,7 +1775,7 @@ class GenericCliClient {
         attachments.push({ kind: "viewer", label: "Composition Viewer", path: viewerPath });
         attachmentPaths.push(viewerPath);
       } else notices.push(request.viewerError || "The requested Composition Viewer image was unavailable.");
-    } else if (request.viewerRequested) notices.push(request.viewerError || "The requested Composition Viewer image was unavailable.");
+    } else if (request.viewerRequested && !request.viewerSkipped) notices.push(request.viewerError || "The requested Composition Viewer image was unavailable.");
     if (request.attachAeUi) {
       const uiPath = await captureAfterEffectsWindow();
       if (uiPath) {
@@ -1811,14 +1958,25 @@ function refreshModels(provider = state.provider, force = false): void {
 }
 
 async function handleRequest(request: ChatRequest): Promise<void> {
+  const requestGeneration = conversationGeneration;
+  let settingsChanged = false;
   if (typeof request.trustAfterEffectsMcp === "boolean") {
+    settingsChanged = settingsChanged || state.trustAfterEffectsMcp !== request.trustAfterEffectsMcp;
     state.trustAfterEffectsMcp = request.trustAfterEffectsMcp;
   }
   if (typeof request.noApprovalPrompts === "boolean") {
+    settingsChanged = settingsChanged || state.noApprovalPrompts !== request.noApprovalPrompts;
     state.noApprovalPrompts = request.noApprovalPrompts;
+  }
+  if (settingsChanged) {
     saveSettings();
     saveState();
   }
+  // The trust choice is a scoped app-server config override. Apply it before
+  // accepting the next turn; if another turn is already running, defer until
+  // the next request rather than interrupting or restarting it here.
+  if (state.provider === "codex" && !state.busy) await appServer.ensureTrustSetting(requestGeneration);
+  if (request.action === "send") assertCurrentConversation(requestGeneration);
   switch (request.action) {
     case "status":
       refreshProviderCatalog();
@@ -1843,7 +2001,7 @@ async function handleRequest(request: ChatRequest): Promise<void> {
         if (!prompt) throw new Error("Enter a message first.");
         if (state.busy) throw new Error(`${state.providerName} is already working. Stop the current turn or wait for it to finish.`);
         validateModelChoice(state.modelCatalogs[state.provider], state.modelChoices[state.provider] || DEFAULT_MODEL_CHOICE);
-        const generation = conversationGeneration;
+        const generation = requestGeneration;
         preparingGeneration = generation;
         state.busy = true;
         state.statusText = "Preparing request...";
@@ -1939,6 +2097,14 @@ async function handleRequest(request: ChatRequest): Promise<void> {
 
 let processing = false;
 let controlInProgress: Promise<void> | null = null;
+function discardQueuedSendRequests(): void {
+  for (const name of fs.readdirSync(REQUEST_DIR).filter(name => name.endsWith(".json"))) {
+    const requestPath = path.join(REQUEST_DIR, name);
+    try {
+      if (JSON.parse(fs.readFileSync(requestPath, "utf8")).action === "send") fs.unlinkSync(requestPath);
+    } catch {}
+  }
+}
 function cancelOwnedPendingAeCommand(): void {
   try {
     const command = JSON.parse(fs.readFileSync(AE_COMMAND_PATH, "utf8"));
